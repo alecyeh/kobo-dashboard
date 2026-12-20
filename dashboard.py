@@ -63,6 +63,17 @@
 # alert banner if any. Full layout returns at 06:00.
 # v14: banner expiry on a later day shows its weekday ("until Fri
 # 12:30 PM") — time alone looked expired-but-stuck.
+# v17: holidays filtered to statutory only (Alec's request).
+# Canada = Alberta's 9 statutory holidays; Google's feed lacks
+# Family Day, so it is computed (3rd Monday of February). Boxing
+# Day / Heritage Day / Sep 30 are not Alberta statutory holidays
+# and are excluded. Taiwan = national holidays incl. 補假 days;
+# observances （冬至/元宵/中元/重陽/婦女節/青年節/軍人節/農民節） excluded.
+# v16: Canada + Taiwan public holiday calendars (Google's public
+# feeds, built in — no config needed; HOLIDAYS=0 in config.sh
+# disables). Holidays appear as all-day schedule rows prefixed
+# "CA ·" / "TW ·" (Taiwan titles in Traditional Chinese). Fetch
+# failure uses cache and never marks the dashboard stale.
 # v15: optional self-update, so new versions need no USB. If
 # UPDATE_URL is set in config.sh it points at a JSON manifest
 # {"version": N, "url": ".../dashboard.py", "sha256": "..."}.
@@ -108,7 +119,7 @@ try:
 except ImportError:  # Python < 3.9
     ZoneInfo = None
 
-DASH_VERSION = 15
+DASH_VERSION = 17
 DIR = os.path.dirname(os.path.abspath(__file__))
 CACHE = os.path.join(DIR, "cache")
 LOG_PATH = os.path.join(DIR, "dashboard.log")
@@ -782,6 +793,29 @@ def maybe_self_update():
         log("update restart failed (%s); new version runs on next start" % e)
 
 
+# Statutory holidays only (v17). Canada: Alberta's statutory list
+# (Family Day is computed separately — Google's feed omits it).
+# Taiwan: national holidays; 補假 (make-up) days of these count too.
+STATUTORY_CA = {
+    "New Year's Day", "Good Friday", "Victoria Day", "Canada Day",
+    "Labour Day", "Thanksgiving Day", "Remembrance Day",
+    "Christmas Day",
+}
+STATUTORY_TW = {
+    "中華民國開國紀念日/元旦", "農曆除夕", "農曆春節", "農曆春節假日",
+    "和平紀念日", "兒童節", "清明節", "勞動節", "端午節", "中秋節",
+    "教師節", "台灣光復節", "中華民國國慶日", "行憲紀念日",
+}
+
+
+def is_statutory_holiday(tag, title):
+    if tag == "CA":
+        return title in STATUTORY_CA
+    if title in STATUTORY_TW:
+        return True
+    return title.endswith("補假") and title[:-2] in STATUTORY_TW
+
+
 def refresh_data():
     """Fetch weather + calendars; keep last good cache on failure.
 
@@ -840,6 +874,50 @@ def refresh_data():
                     events.extend(parse_ics(body, today))
                 except Exception as e:
                     log("calendar %d parse failed: %s" % (n, e))
+        events.sort(key=lambda e: (e[0], e[1] != "All day", e[1], e[2]))
+
+    # v16: Canada + Taiwan holidays from Google's public feeds.
+    if str(CFG.get("HOLIDAYS", "1")).strip() != "0":
+        for tag, cache_name, default_url in (
+            ("CA", "hol_ca.ics",
+             "https://calendar.google.com/calendar/ical/"
+             "en.canadian%23holiday%40group.v.calendar.google.com"
+             "/public/basic.ics"),
+            ("TW", "hol_tw.ics",
+             "https://calendar.google.com/calendar/ical/"
+             "zh-tw.taiwan%23holiday%40group.v.calendar.google.com"
+             "/public/basic.ics"),
+        ):
+            url = CFG.get("HOLIDAYS_" + tag, "") or default_url
+            body = curl_fetch(url, "holidays " + tag,
+                              required="BEGIN:VCALENDAR")
+            if body:
+                cache_write(cache_name, body)
+            else:
+                body = cache_read(cache_name)
+            if body:
+                try:
+                    for offset, label, title, end in parse_ics(body, today):
+                        title = title.replace(" (regional holiday)", "")
+                        if not is_statutory_holiday(tag, title):
+                            continue
+                        events.append((offset, label,
+                                       "%s · %s" % (tag, title), end))
+                except Exception as e:
+                    log("holidays %s parse failed: %s" % (tag, e))
+        # Alberta Family Day is missing from Google's Canada feed;
+        # compute it (3rd Monday of February).
+        for year in (today.year, today.year + 1):
+            feb1 = date(year, 2, 1)
+            first_monday = feb1 + timedelta(days=(7 - feb1.weekday()) % 7)
+            family_day = first_monday + timedelta(days=14)
+            offset = (family_day - today).days
+            if 0 <= offset < 4:
+                end = datetime(family_day.year, family_day.month,
+                               family_day.day, tzinfo=LOCAL_TZ) \
+                    + timedelta(days=1)
+                events.append((offset, "All day",
+                               "CA · Family Day", end))
         events.sort(key=lambda e: (e[0], e[1] != "All day", e[1], e[2]))
 
     # v13: Environment Canada alert banner. Failure here must not
